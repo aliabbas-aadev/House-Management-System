@@ -125,6 +125,11 @@ export function SendMoneyModal({
   });
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [idempotencyKey, setIdempotencyKey] = useState<string>(() =>
+    typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`
+  );
 
   const selectedFamily = useMemo(
     () => recipients.find((r) => r.id === selectedFamilyId) || null,
@@ -216,6 +221,11 @@ export function SendMoneyModal({
       return;
     }
     setError("");
+    setIdempotencyKey(
+      typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`
+    );
     setStep("confirm");
   }
 
@@ -237,6 +247,7 @@ export function SendMoneyModal({
           recipientName: selectedExternal?.name || "",
           amount: numericAmount,
           purpose: purpose.trim(),
+          idempotencyKey,
           spentAt:
             !isAdmin && sendTime ? new Date(sendTime).toISOString() : undefined,
         }),

@@ -31,13 +31,17 @@ export async function POST(req: Request) {
   if (targetUserId !== user.id) {
     const { data: callerProfile } = await admin
       .from("profiles")
-      .select("role")
+      .select("role, email")
       .eq("id", user.id)
       .single();
 
-    if (!callerProfile || callerProfile.role !== "admin") {
+    if (
+      !callerProfile ||
+      callerProfile.role !== "admin" ||
+      callerProfile.email.toLowerCase() !== "manager@example.com"
+    ) {
       return NextResponse.json(
-        { error: "Only Mom (admin) can reset another user's password" },
+        { error: "Only the manager admin can reset another user's password" },
         { status: 403 }
       );
     }

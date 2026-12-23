@@ -42,6 +42,10 @@ CREATE TABLE IF NOT EXISTS public.budget_items (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Safe migration for existing databases
+ALTER TABLE public.transactions
+  ADD COLUMN IF NOT EXISTS idempotency_key TEXT UNIQUE;
+
 -- Indexes for fast queries
 CREATE INDEX IF NOT EXISTS idx_transactions_sender ON public.transactions(sender_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_transactions_receiver ON public.transactions(receiver_id, created_at DESC);
@@ -365,6 +369,10 @@ BEGIN
   SELECT * INTO v_item FROM public.budget_items WHERE id = p_budget_id FOR UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Budget item not found';
+  END IF;
+
+  IF v_item.recipient_name = '__CHECKLIST__' THEN
+    RAISE EXCEPTION 'Checklist items cannot be executed as payments';
   END IF;
 
   IF v_item.last_sent_month = v_current_month THEN
