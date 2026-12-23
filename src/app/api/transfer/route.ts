@@ -16,6 +16,10 @@ export async function POST(req: Request) {
   const amount = Number(body.amount);
   const purpose = typeof body.purpose === "string" ? body.purpose.trim() : "";
   const spentAtRaw = typeof body.spentAt === "string" ? body.spentAt : "";
+  const idempotencyKey =
+    typeof body.idempotencyKey === "string" && body.idempotencyKey
+      ? body.idempotencyKey
+      : null;
 
   if (!Number.isFinite(amount) || amount <= 0) {
     return NextResponse.json(
@@ -26,7 +30,6 @@ export async function POST(req: Request) {
 
   const admin = createAdminSupabase();
 
-  // Fetch sender profile
   const { data: sender, error: senderErr } = await admin
     .from("profiles")
     .select("id, name, email, role, balance")
@@ -39,19 +42,17 @@ export async function POST(req: Request) {
 
   if (sender.email.toLowerCase() === "contributor@example.com") {
     return NextResponse.json(
-      { error: "Only Mom manages transfers from the household fund" },
+      { error: "Only the manager admin manages transfers from the household fund" },
       { status: 403 }
     );
   }
 
-  if (Number(sender.balance) < amount) {
-    return NextResponse.json(
-      { error: "Insufficient balance in your account" },
-      { status: 400 }
-    );
-  }
+  const txTime =
+    spentAtRaw && !Number.isNaN(Date.parse(spentAtRaw))
+      ? new Date(spentAtRaw).toISOString()
+      : new Date().toISOString();
 
-  // Family / Sibling transfer (Mom -> Child OR Sibling -> Sibling/Mom)
+  // Family / Sibling transfer (Manager -> Child OR Member -> Member/Manager)
   if (mode === "child" || mode === "family") {
     const targetId = typeof body.childId === "string" ? body.childId : "";
     if (!targetId) {
@@ -64,13 +65,13 @@ export async function POST(req: Request) {
       );
     }
 
-    // Use atomic RPC if Mom -> Child
     if (sender.role === "admin") {
       const { data, error } = await admin.rpc("send_to_child", {
         p_mom_id: user.id,
         p_child_id: targetId,
         p_amount: amount,
         p_purpose: purpose || "Allowance",
+        p_idempotency_key: idempotencyKey,
       });
       if (error) {
         return NextResponse.json({ error: error.message }, { status: 400 });
@@ -78,59 +79,22 @@ export async function POST(req: Request) {
       return NextResponse.json(data);
     }
 
-    // Sibling -> Sibling / Mom transfer
-    const { data: receiver, error: recErr } = await admin
-      .from("profiles")
-      .select("id, name, balance")
-      .eq("id", targetId)
-      .single();
-
-    if (recErr || !receiver) {
-      return NextResponse.json({ error: "Recipient not found" }, { status: 404 });
-    }
-
-    const { error: decErr } = await admin
-      .from("profiles")
-      .update({ balance: Number(sender.balance) - amount })
-      .eq("id", sender.id)
-      .gte("balance", amount);
-
-    if (decErr) {
-      return NextResponse.json({ error: decErr.message }, { status: 400 });
-    }
-
-    const { error: incErr } = await admin
-      .from("profiles")
-      .update({ balance: Number(receiver.balance) + amount })
-      .eq("id", receiver.id);
-
-    if (incErr) {
-      return NextResponse.json({ error: incErr.message }, { status: 400 });
-    }
-
-    const txTime =
-      spentAtRaw && !Number.isNaN(Date.parse(spentAtRaw))
-        ? new Date(spentAtRaw).toISOString()
-        : new Date().toISOString();
-
-    const { error: txErr } = await admin.from("transactions").insert({
-      type: "transfer",
-      sender_id: sender.id,
-      receiver_id: receiver.id,
-      recipient_name: receiver.name,
-      amount,
-      purpose: purpose || "Transfer",
-      created_at: txTime,
+    const { data, error } = await admin.rpc("member_transfer", {
+      p_sender_id: sender.id,
+      p_receiver_id: targetId,
+      p_amount: amount,
+      p_purpose: purpose || "Transfer",
+      p_created_at: txTime,
+      p_idempotency_key: idempotencyKey,
     });
 
-    if (txErr) {
-      return NextResponse.json({ error: txErr.message }, { status: 400 });
+    if (error) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
     }
-
-    return NextResponse.json({ ok: true });
+    return NextResponse.json(data);
   }
 
-  // External / Spend anywhere (Mom OR Child)
+  // External / Spend anywhere (Manager OR Member)
   if (mode === "external") {
     const recipientName =
       typeof body.recipientName === "string" ? body.recipientName.trim() : "";
@@ -154,6 +118,7 @@ export async function POST(req: Request) {
         p_recipient_name: recipientName,
         p_purpose: purpose,
         p_amount: amount,
+        p_idempotency_key: idempotencyKey,
       });
       if (error) {
         return NextResponse.json({ error: error.message }, { status: 400 });
@@ -161,36 +126,19 @@ export async function POST(req: Request) {
       return NextResponse.json(data);
     }
 
-    const { error: decErr } = await admin
-      .from("profiles")
-      .update({ balance: Number(sender.balance) - amount })
-      .eq("id", sender.id)
-      .gte("balance", amount);
-
-    if (decErr) {
-      return NextResponse.json({ error: decErr.message }, { status: 400 });
-    }
-
-    const txTime =
-      spentAtRaw && !Number.isNaN(Date.parse(spentAtRaw))
-        ? new Date(spentAtRaw).toISOString()
-        : new Date().toISOString();
-
-    const { error: txErr } = await admin.from("transactions").insert({
-      type: "external_spend",
-      sender_id: sender.id,
-      receiver_id: null,
-      recipient_name: recipientName,
-      amount,
-      purpose,
-      created_at: txTime,
+    const { data, error } = await admin.rpc("member_external_spend", {
+      p_sender_id: sender.id,
+      p_recipient_name: recipientName,
+      p_purpose: purpose,
+      p_amount: amount,
+      p_created_at: txTime,
+      p_idempotency_key: idempotencyKey,
     });
 
-    if (txErr) {
-      return NextResponse.json({ error: txErr.message }, { status: 400 });
+    if (error) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
     }
-
-    return NextResponse.json({ ok: true });
+    return NextResponse.json(data);
   }
 
   return NextResponse.json({ error: "Invalid transfer mode" }, { status: 400 });

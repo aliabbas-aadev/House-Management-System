@@ -1,9 +1,9 @@
--- House Expense Management System - Supabase PostgreSQL Schema
--- Run this in your Supabase SQL Editor if tables are not yet created.
+-- House Expense Management System - Hardened Supabase PostgreSQL Schema
+-- Run this in your PostgreSQL / Supabase SQL Editor.
 
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
--- 1. Profiles table (linked 1-to-1 with auth.users, 6 fixed family users)
+-- 1. Profiles table (linked 1-to-1 with auth.users)
 CREATE TABLE IF NOT EXISTS public.profiles (
   id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 2. Transactions table
+-- 2. Transactions table (append-only ledger with optional idempotency key)
 CREATE TABLE IF NOT EXISTS public.transactions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   type TEXT NOT NULL CHECK (type IN ('fund_in', 'transfer', 'external_spend', 'child_spend', 'budget_send')),
@@ -24,10 +24,11 @@ CREATE TABLE IF NOT EXISTS public.transactions (
   amount NUMERIC(12, 2) NOT NULL CHECK (amount > 0),
   purpose TEXT NOT NULL,
   location TEXT,
+  idempotency_key TEXT UNIQUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 3. Monthly Budget Schedule (defaults / scheduled items like House Rent)
+-- 3. Monthly Budget Schedule & Checklist
 CREATE TABLE IF NOT EXISTS public.budget_items (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   created_by UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
@@ -36,7 +37,7 @@ CREATE TABLE IF NOT EXISTS public.budget_items (
   recipient_child_id UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
   amount NUMERIC(12, 2) NOT NULL CHECK (amount > 0),
   purpose TEXT NOT NULL,
-  last_sent_month TEXT, -- Format: 'YYYY-MM' (e.g. '2026-12'). Prevents sending twice in same month.
+  last_sent_month TEXT,
   last_sent_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -51,45 +52,55 @@ ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.transactions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.budget_items ENABLE ROW LEVEL SECURITY;
 
--- Profiles policies: users can view their own profile; admin (Mom) can view all profiles
+-- Non-recursive admin helper (prevents infinite RLS recursion on profiles)
+CREATE OR REPLACE FUNCTION public.is_admin()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.profiles
+    WHERE id = auth.uid() AND role = 'admin'
+  );
+$$;
+
+-- RLS Policies (read-only for authenticated users; mutations happen via server-side service_role RPCs)
+DROP POLICY IF EXISTS "Profiles readable by owner or admin" ON public.profiles;
 CREATE POLICY "Profiles readable by owner or admin" ON public.profiles
   FOR SELECT USING (
-    auth.uid() = id OR
-    EXISTS (SELECT 1 FROM public.profiles p WHERE p.id = auth.uid() AND p.role = 'admin')
+    auth.uid() = id OR public.is_admin()
   );
 
--- Transactions policies: users can view transactions where they are sender or receiver; admin can view all
+DROP POLICY IF EXISTS "Transactions readable by participant or admin" ON public.transactions;
 CREATE POLICY "Transactions readable by participant or admin" ON public.transactions
   FOR SELECT USING (
-    auth.uid() = sender_id OR
-    auth.uid() = receiver_id OR
-    EXISTS (SELECT 1 FROM public.profiles p WHERE p.id = auth.uid() AND p.role = 'admin')
+    auth.uid() = sender_id OR auth.uid() = receiver_id OR public.is_admin()
   );
 
--- Budget items policies: admin only
+DROP POLICY IF EXISTS "Budget items readable by admin" ON public.budget_items;
 CREATE POLICY "Budget items readable by admin" ON public.budget_items
-  FOR SELECT USING (
-    EXISTS (SELECT 1 FROM public.profiles p WHERE p.id = auth.uid() AND p.role = 'admin')
-  );
+  FOR SELECT USING (public.is_admin());
 
+DROP POLICY IF EXISTS "Budget items insertable by admin" ON public.budget_items;
 CREATE POLICY "Budget items insertable by admin" ON public.budget_items
-  FOR INSERT WITH CHECK (
-    EXISTS (SELECT 1 FROM public.profiles p WHERE p.id = auth.uid() AND p.role = 'admin')
-  );
+  FOR INSERT WITH CHECK (public.is_admin());
 
+DROP POLICY IF EXISTS "Budget items deletable by admin" ON public.budget_items;
 CREATE POLICY "Budget items deletable by admin" ON public.budget_items
-  FOR DELETE USING (
-    EXISTS (SELECT 1 FROM public.profiles p WHERE p.id = auth.uid() AND p.role = 'admin')
-  );
+  FOR DELETE USING (public.is_admin());
 
--- Atomic RPC: Mom adds funds to her account
+-- Atomic RPC: Add funds to household wallet (service_role only)
 CREATE OR REPLACE FUNCTION public.add_mom_funds(
   p_mom_id UUID,
   p_amount NUMERIC,
-  p_note TEXT DEFAULT 'Funds received'
+  p_note TEXT DEFAULT 'Funds received',
+  p_idempotency_key TEXT DEFAULT NULL
 ) RETURNS JSONB
 LANGUAGE plpgsql
 SECURITY DEFINER
+SET search_path = public
 AS $$
 DECLARE
   v_role TEXT;
@@ -99,9 +110,15 @@ BEGIN
     RAISE EXCEPTION 'Amount must be greater than zero';
   END IF;
 
+  IF p_idempotency_key IS NOT NULL AND EXISTS (
+    SELECT 1 FROM public.transactions WHERE idempotency_key = p_idempotency_key
+  ) THEN
+    RETURN jsonb_build_object('ok', true, 'duplicate', true);
+  END IF;
+
   SELECT role INTO v_role FROM public.profiles WHERE id = p_mom_id FOR UPDATE;
   IF v_role IS NULL OR v_role <> 'admin' THEN
-    RAISE EXCEPTION 'Only Mom (admin) can add funds';
+    RAISE EXCEPTION 'Only admin can add funds';
   END IF;
 
   UPDATE public.profiles
@@ -109,22 +126,24 @@ BEGIN
   WHERE id = p_mom_id
   RETURNING balance INTO v_new_balance;
 
-  INSERT INTO public.transactions (type, sender_id, receiver_id, recipient_name, amount, purpose)
-  VALUES ('fund_in', NULL, p_mom_id, 'Mom Wallet', p_amount, COALESCE(NULLIF(TRIM(p_note), ''), 'Funds received'));
+  INSERT INTO public.transactions (type, sender_id, receiver_id, recipient_name, amount, purpose, idempotency_key)
+  VALUES ('fund_in', NULL, p_mom_id, 'Household Wallet', p_amount, COALESCE(NULLIF(TRIM(p_note), ''), 'Funds received'), p_idempotency_key);
 
   RETURN jsonb_build_object('ok', true, 'balance', v_new_balance);
 END;
 $$;
 
--- Atomic RPC: Mom sends money to a child
+-- Atomic RPC: Admin sends money to a child (service_role only)
 CREATE OR REPLACE FUNCTION public.send_to_child(
   p_mom_id UUID,
   p_child_id UUID,
   p_amount NUMERIC,
-  p_purpose TEXT
+  p_purpose TEXT,
+  p_idempotency_key TEXT DEFAULT NULL
 ) RETURNS JSONB
 LANGUAGE plpgsql
 SECURITY DEFINER
+SET search_path = public
 AS $$
 DECLARE
   v_mom_role TEXT;
@@ -136,12 +155,18 @@ BEGIN
     RAISE EXCEPTION 'Amount must be greater than zero';
   END IF;
 
+  IF p_idempotency_key IS NOT NULL AND EXISTS (
+    SELECT 1 FROM public.transactions WHERE idempotency_key = p_idempotency_key
+  ) THEN
+    RETURN jsonb_build_object('ok', true, 'duplicate', true);
+  END IF;
+
   SELECT role, balance INTO v_mom_role, v_mom_bal FROM public.profiles WHERE id = p_mom_id FOR UPDATE;
   IF v_mom_role <> 'admin' THEN
-    RAISE EXCEPTION 'Only Mom (admin) can distribute funds';
+    RAISE EXCEPTION 'Only admin can distribute funds';
   END IF;
   IF v_mom_bal < p_amount THEN
-    RAISE EXCEPTION 'Insufficient balance in Mom account';
+    RAISE EXCEPTION 'Insufficient balance';
   END IF;
 
   SELECT name, role INTO v_child_name, v_child_role FROM public.profiles WHERE id = p_child_id FOR UPDATE;
@@ -152,28 +177,24 @@ BEGIN
   UPDATE public.profiles SET balance = balance - p_amount WHERE id = p_mom_id;
   UPDATE public.profiles SET balance = balance + p_amount WHERE id = p_child_id;
 
-  INSERT INTO public.transactions (type, sender_id, receiver_id, recipient_name, amount, purpose)
-  VALUES ('transfer', p_mom_id, p_child_id, v_child_name, p_amount, COALESCE(NULLIF(TRIM(p_purpose), ''), 'Allowance'));
+  INSERT INTO public.transactions (type, sender_id, receiver_id, recipient_name, amount, purpose, idempotency_key)
+  VALUES ('transfer', p_mom_id, p_child_id, v_child_name, p_amount, COALESCE(NULLIF(TRIM(p_purpose), ''), 'Allowance'), p_idempotency_key);
 
   RETURN jsonb_build_object('ok', true);
 END;
 $$;
 
--- Grant permissions for Supabase API roles
-GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
-GRANT ALL ON ALL TABLES IN SCHEMA public TO authenticated, service_role;
-GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO authenticated, service_role;
-GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO authenticated, service_role;
-
--- Atomic RPC: Mom sends money to external recipient (daily grocery, vendor, etc.)
+-- Atomic RPC: Admin sends money to external recipient (service_role only)
 CREATE OR REPLACE FUNCTION public.send_to_external(
   p_mom_id UUID,
   p_recipient_name TEXT,
   p_purpose TEXT,
-  p_amount NUMERIC
+  p_amount NUMERIC,
+  p_idempotency_key TEXT DEFAULT NULL
 ) RETURNS JSONB
 LANGUAGE plpgsql
 SECURITY DEFINER
+SET search_path = public
 AS $$
 DECLARE
   v_mom_role TEXT;
@@ -189,93 +210,156 @@ BEGIN
     RAISE EXCEPTION 'Purpose is required';
   END IF;
 
+  IF p_idempotency_key IS NOT NULL AND EXISTS (
+    SELECT 1 FROM public.transactions WHERE idempotency_key = p_idempotency_key
+  ) THEN
+    RETURN jsonb_build_object('ok', true, 'duplicate', true);
+  END IF;
+
   SELECT role, balance INTO v_mom_role, v_mom_bal FROM public.profiles WHERE id = p_mom_id FOR UPDATE;
   IF v_mom_role <> 'admin' THEN
-    RAISE EXCEPTION 'Only Mom (admin) can send external payments';
+    RAISE EXCEPTION 'Only admin can send external payments';
   END IF;
   IF v_mom_bal < p_amount THEN
-    RAISE EXCEPTION 'Insufficient balance in Mom account';
+    RAISE EXCEPTION 'Insufficient balance';
   END IF;
 
   UPDATE public.profiles SET balance = balance - p_amount WHERE id = p_mom_id;
 
-  INSERT INTO public.transactions (type, sender_id, receiver_id, recipient_name, amount, purpose)
-  VALUES ('external_spend', p_mom_id, NULL, TRIM(p_recipient_name), p_amount, TRIM(p_purpose));
+  INSERT INTO public.transactions (type, sender_id, receiver_id, recipient_name, amount, purpose, idempotency_key)
+  VALUES ('external_spend', p_mom_id, NULL, TRIM(p_recipient_name), p_amount, TRIM(p_purpose), p_idempotency_key);
 
   RETURN jsonb_build_object('ok', true);
 END;
 $$;
 
--- Grant permissions for Supabase API roles
-GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
-GRANT ALL ON ALL TABLES IN SCHEMA public TO authenticated, service_role;
-GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO authenticated, service_role;
-GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO authenticated, service_role;
-
--- Atomic RPC: Child records a spend (reason, where, how much)
-CREATE OR REPLACE FUNCTION public.child_spend(
-  p_child_id UUID,
+-- Atomic RPC: Member-to-member (sibling/family) transfer with deadlock-safe row locking
+CREATE OR REPLACE FUNCTION public.member_transfer(
+  p_sender_id UUID,
+  p_receiver_id UUID,
   p_amount NUMERIC,
-  p_reason TEXT,
-  p_location TEXT
+  p_purpose TEXT,
+  p_created_at TIMESTAMPTZ DEFAULT NOW(),
+  p_idempotency_key TEXT DEFAULT NULL
 ) RETURNS JSONB
 LANGUAGE plpgsql
 SECURITY DEFINER
+SET search_path = public
 AS $$
 DECLARE
-  v_child_bal NUMERIC;
-  v_child_role TEXT;
+  v_sender_bal NUMERIC;
+  v_receiver_name TEXT;
 BEGIN
   IF p_amount IS NULL OR p_amount <= 0 THEN
     RAISE EXCEPTION 'Amount must be greater than zero';
   END IF;
-  IF TRIM(COALESCE(p_reason, '')) = '' THEN
-    RAISE EXCEPTION 'Reason to spend is required';
-  END IF;
-  IF TRIM(COALESCE(p_location, '')) = '' THEN
-    RAISE EXCEPTION 'Where to spend is required';
+  IF p_sender_id = p_receiver_id THEN
+    RAISE EXCEPTION 'Cannot transfer to yourself';
   END IF;
 
-  SELECT role, balance INTO v_child_role, v_child_bal FROM public.profiles WHERE id = p_child_id FOR UPDATE;
-  IF v_child_role IS NULL THEN
-    RAISE EXCEPTION 'User not found';
+  IF p_idempotency_key IS NOT NULL AND EXISTS (
+    SELECT 1 FROM public.transactions WHERE idempotency_key = p_idempotency_key
+  ) THEN
+    RETURN jsonb_build_object('ok', true, 'duplicate', true);
   END IF;
-  IF v_child_bal < p_amount THEN
+
+  -- Lock in deterministic UUID order to avoid deadlocks
+  IF p_sender_id < p_receiver_id THEN
+    SELECT balance INTO v_sender_bal FROM public.profiles WHERE id = p_sender_id FOR UPDATE;
+    SELECT name INTO v_receiver_name FROM public.profiles WHERE id = p_receiver_id FOR UPDATE;
+  ELSE
+    SELECT name INTO v_receiver_name FROM public.profiles WHERE id = p_receiver_id FOR UPDATE;
+    SELECT balance INTO v_sender_bal FROM public.profiles WHERE id = p_sender_id FOR UPDATE;
+  END IF;
+
+  IF v_sender_bal IS NULL THEN
+    RAISE EXCEPTION 'Sender not found';
+  END IF;
+  IF v_receiver_name IS NULL THEN
+    RAISE EXCEPTION 'Recipient not found';
+  END IF;
+  IF v_sender_bal < p_amount THEN
     RAISE EXCEPTION 'Insufficient balance';
   END IF;
 
-  UPDATE public.profiles SET balance = balance - p_amount WHERE id = p_child_id;
+  UPDATE public.profiles SET balance = balance - p_amount WHERE id = p_sender_id;
+  UPDATE public.profiles SET balance = balance + p_amount WHERE id = p_receiver_id;
 
-  INSERT INTO public.transactions (type, sender_id, receiver_id, recipient_name, amount, purpose, location)
-  VALUES ('child_spend', p_child_id, NULL, TRIM(p_location), p_amount, TRIM(p_reason), TRIM(p_location));
+  INSERT INTO public.transactions (type, sender_id, receiver_id, recipient_name, amount, purpose, created_at, idempotency_key)
+  VALUES ('transfer', p_sender_id, p_receiver_id, v_receiver_name, p_amount, COALESCE(NULLIF(TRIM(p_purpose), ''), 'Transfer'), COALESCE(p_created_at, NOW()), p_idempotency_key);
 
   RETURN jsonb_build_object('ok', true);
 END;
 $$;
 
--- Grant permissions for Supabase API roles
-GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
-GRANT ALL ON ALL TABLES IN SCHEMA public TO authenticated, service_role;
-GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO authenticated, service_role;
-GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO authenticated, service_role;
-
--- Atomic RPC: Mom clicks Send on a Monthly Budget Schedule item
-CREATE OR REPLACE FUNCTION public.execute_budget_item(
-  p_mom_id UUID,
-  p_budget_id UUID,
-  p_month_key TEXT
+-- Atomic RPC: Member external spend (service_role only)
+CREATE OR REPLACE FUNCTION public.member_external_spend(
+  p_sender_id UUID,
+  p_recipient_name TEXT,
+  p_purpose TEXT,
+  p_amount NUMERIC,
+  p_created_at TIMESTAMPTZ DEFAULT NOW(),
+  p_idempotency_key TEXT DEFAULT NULL
 ) RETURNS JSONB
 LANGUAGE plpgsql
 SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_sender_bal NUMERIC;
+BEGIN
+  IF p_amount IS NULL OR p_amount <= 0 THEN
+    RAISE EXCEPTION 'Amount must be greater than zero';
+  END IF;
+  IF TRIM(COALESCE(p_recipient_name, '')) = '' THEN
+    RAISE EXCEPTION 'Recipient name is required';
+  END IF;
+  IF TRIM(COALESCE(p_purpose, '')) = '' THEN
+    RAISE EXCEPTION 'Purpose is required';
+  END IF;
+
+  IF p_idempotency_key IS NOT NULL AND EXISTS (
+    SELECT 1 FROM public.transactions WHERE idempotency_key = p_idempotency_key
+  ) THEN
+    RETURN jsonb_build_object('ok', true, 'duplicate', true);
+  END IF;
+
+  SELECT balance INTO v_sender_bal FROM public.profiles WHERE id = p_sender_id FOR UPDATE;
+  IF v_sender_bal IS NULL THEN
+    RAISE EXCEPTION 'Sender not found';
+  END IF;
+  IF v_sender_bal < p_amount THEN
+    RAISE EXCEPTION 'Insufficient balance';
+  END IF;
+
+  UPDATE public.profiles SET balance = balance - p_amount WHERE id = p_sender_id;
+
+  INSERT INTO public.transactions (type, sender_id, receiver_id, recipient_name, amount, purpose, created_at, idempotency_key)
+  VALUES ('external_spend', p_sender_id, NULL, TRIM(p_recipient_name), p_amount, TRIM(p_purpose), COALESCE(p_created_at, NOW()), p_idempotency_key);
+
+  RETURN jsonb_build_object('ok', true);
+END;
+$$;
+
+-- Atomic RPC: Execute scheduled budget default item once per server-derived month
+CREATE OR REPLACE FUNCTION public.execute_budget_item(
+  p_mom_id UUID,
+  p_budget_id UUID,
+  p_month_key TEXT DEFAULT NULL
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
 AS $$
 DECLARE
   v_mom_role TEXT;
   v_mom_bal NUMERIC;
   v_item RECORD;
+  v_current_month TEXT := to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM');
 BEGIN
   SELECT role, balance INTO v_mom_role, v_mom_bal FROM public.profiles WHERE id = p_mom_id FOR UPDATE;
   IF v_mom_role <> 'admin' THEN
-    RAISE EXCEPTION 'Only Mom (admin) can execute budget payments';
+    RAISE EXCEPTION 'Only admin can execute budget payments';
   END IF;
 
   SELECT * INTO v_item FROM public.budget_items WHERE id = p_budget_id FOR UPDATE;
@@ -283,12 +367,12 @@ BEGIN
     RAISE EXCEPTION 'Budget item not found';
   END IF;
 
-  IF v_item.last_sent_month = p_month_key THEN
-    RAISE EXCEPTION 'Already sent for this month (%)', p_month_key;
+  IF v_item.last_sent_month = v_current_month THEN
+    RAISE EXCEPTION 'Already sent for this month (%)', v_current_month;
   END IF;
 
   IF v_mom_bal < v_item.amount THEN
-    RAISE EXCEPTION 'Insufficient balance in Mom account';
+    RAISE EXCEPTION 'Insufficient balance';
   END IF;
 
   UPDATE public.profiles SET balance = balance - v_item.amount WHERE id = p_mom_id;
@@ -298,18 +382,33 @@ BEGIN
   END IF;
 
   UPDATE public.budget_items
-  SET last_sent_month = p_month_key, last_sent_at = NOW()
+  SET last_sent_month = v_current_month, last_sent_at = NOW()
   WHERE id = p_budget_id;
 
   INSERT INTO public.transactions (type, sender_id, receiver_id, recipient_name, amount, purpose)
   VALUES ('budget_send', p_mom_id, v_item.recipient_child_id, v_item.recipient_name, v_item.amount, v_item.title || ' — ' || v_item.purpose);
 
-  RETURN jsonb_build_object('ok', true);
+  RETURN jsonb_build_object('ok', true, 'month', v_current_month);
 END;
 $$;
 
--- Grant permissions for Supabase API roles
+-- Strict permissions: revoke direct RPC execution from anon/authenticated; only service_role (Next.js API) can execute
 GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
-GRANT ALL ON ALL TABLES IN SCHEMA public TO authenticated, service_role;
-GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO authenticated, service_role;
-GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO authenticated, service_role;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO authenticated;
+GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
+GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO service_role;
+
+REVOKE ALL ON FUNCTION public.add_mom_funds(UUID, NUMERIC, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.send_to_child(UUID, UUID, NUMERIC, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.send_to_external(UUID, TEXT, TEXT, NUMERIC, TEXT) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.member_transfer(UUID, UUID, NUMERIC, TEXT, TIMESTAMPTZ, TEXT) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.member_external_spend(UUID, TEXT, TEXT, NUMERIC, TIMESTAMPTZ, TEXT) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.execute_budget_item(UUID, UUID, TEXT) FROM PUBLIC, anon, authenticated;
+
+GRANT EXECUTE ON FUNCTION public.add_mom_funds(UUID, NUMERIC, TEXT, TEXT) TO service_role;
+GRANT EXECUTE ON FUNCTION public.send_to_child(UUID, UUID, NUMERIC, TEXT, TEXT) TO service_role;
+GRANT EXECUTE ON FUNCTION public.send_to_external(UUID, TEXT, TEXT, NUMERIC, TEXT) TO service_role;
+GRANT EXECUTE ON FUNCTION public.member_transfer(UUID, UUID, NUMERIC, TEXT, TIMESTAMPTZ, TEXT) TO service_role;
+GRANT EXECUTE ON FUNCTION public.member_external_spend(UUID, TEXT, TEXT, NUMERIC, TIMESTAMPTZ, TEXT) TO service_role;
+GRANT EXECUTE ON FUNCTION public.execute_budget_item(UUID, UUID, TEXT) TO service_role;
+GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated, service_role;
