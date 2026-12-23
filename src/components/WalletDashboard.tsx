@@ -67,6 +67,7 @@ export function WalletDashboard() {
   // Forms
   const [fundAmount, setFundAmount] = useState("");
   const [fundNote, setFundNote] = useState("");
+  const [fundIdempotencyKey, setFundIdempotencyKey] = useState("");
 
   const [targetChildId, setTargetChildId] = useState("");
 
@@ -152,10 +153,20 @@ export function WalletDashboard() {
     e.preventDefault();
     setSubmitting(true);
     setFeedback(null);
+    const key =
+      fundIdempotencyKey ||
+      (typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    if (!fundIdempotencyKey) setFundIdempotencyKey(key);
     const res = await fetch("/api/funds/add", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ amount: Number(fundAmount), note: fundNote }),
+      body: JSON.stringify({
+        amount: Number(fundAmount),
+        note: fundNote,
+        idempotencyKey: key,
+      }),
     });
     const data = await res.json();
     setSubmitting(false);
@@ -165,6 +176,7 @@ export function WalletDashboard() {
     }
     setFundAmount("");
     setFundNote("");
+    setFundIdempotencyKey("");
     setShowAddFunds(false);
     setFeedback({ type: "success", text: "Funds added to your wallet!" });
     await loadDashboard();
@@ -468,7 +480,14 @@ export function WalletDashboard() {
               {isDad ? (
                 <div className="flex gap-2.5 mt-4">
                   <button
-                    onClick={() => setShowAddFunds(true)}
+                    onClick={() => {
+                      setFundIdempotencyKey(
+                        typeof crypto !== "undefined" && "randomUUID" in crypto
+                          ? crypto.randomUUID()
+                          : `${Date.now()}-${Math.random().toString(36).slice(2)}`
+                      );
+                      setShowAddFunds(true);
+                    }}
                     className="flex-1 h-11 sm:h-12 rounded-2xl bg-white text-[#9A3412] shadow-[inset_0_-3px_6px_rgba(194,65,12,0.2),0_8px_18px_rgba(0,0,0,0.3)] font-extrabold text-xs sm:text-sm flex items-center justify-center gap-1.5 cursor-pointer"
                   >
                     <PlusCircle className="w-4 h-4 shrink-0" />

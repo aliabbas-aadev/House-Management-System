@@ -45,6 +45,19 @@ export async function POST(req: Request) {
         { status: 403 }
       );
     }
+
+    const { data: targetProfile } = await admin
+      .from("profiles")
+      .select("role")
+      .eq("id", targetUserId)
+      .single();
+
+    if (!targetProfile || targetProfile.role !== "child") {
+      return NextResponse.json(
+        { error: "Admins can only reset child account passwords" },
+        { status: 403 }
+      );
+    }
   }
 
   const { error } = await admin.auth.admin.updateUserById(targetUserId, {

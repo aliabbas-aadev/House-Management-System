@@ -400,7 +400,8 @@ BEGIN
 END;
 $$;
 
--- Strict permissions: revoke direct RPC execution from anon/authenticated; only service_role (Next.js API) can execute
+-- Strict permissions: revoke direct table writes & RPC execution from anon/authenticated; only service_role (Next.js API) can mutate
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC, anon, authenticated;
 GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO authenticated;
 GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;

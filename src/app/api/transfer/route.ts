@@ -11,7 +11,12 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const body = await req.json();
+  let body: Record<string, unknown>;
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
   const mode = body.mode as "child" | "family" | "external";
   const amount = Number(body.amount);
   const purpose = typeof body.purpose === "string" ? body.purpose.trim() : "";
@@ -47,10 +52,22 @@ export async function POST(req: Request) {
     );
   }
 
-  const txTime =
-    spentAtRaw && !Number.isNaN(Date.parse(spentAtRaw))
-      ? new Date(spentAtRaw).toISOString()
-      : new Date().toISOString();
+  const nowMs = Date.now();
+  const parsedMs = spentAtRaw ? Date.parse(spentAtRaw) : NaN;
+  if (
+    spentAtRaw &&
+    (Number.isNaN(parsedMs) ||
+      parsedMs > nowMs + 5 * 60 * 1000 ||
+      parsedMs < nowMs - 90 * 24 * 60 * 60 * 1000)
+  ) {
+    return NextResponse.json(
+      { error: "Transaction time must be within the last 90 days and not in the future" },
+      { status: 400 }
+    );
+  }
+  const txTime = !Number.isNaN(parsedMs)
+    ? new Date(parsedMs).toISOString()
+    : new Date(nowMs).toISOString();
 
   // Family / Sibling transfer (Manager -> Child OR Member -> Member/Manager)
   if (mode === "child" || mode === "family") {

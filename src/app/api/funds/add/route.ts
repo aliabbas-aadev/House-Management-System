@@ -11,9 +11,18 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const body = await req.json();
+  let body: Record<string, unknown>;
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
   const amount = Number(body.amount);
   const note = typeof body.note === "string" ? body.note : "Funds received";
+  const idempotencyKey =
+    typeof body.idempotencyKey === "string" && body.idempotencyKey
+      ? body.idempotencyKey
+      : null;
 
   if (!Number.isFinite(amount) || amount <= 0) {
     return NextResponse.json(
@@ -58,6 +67,7 @@ export async function POST(req: Request) {
     p_mom_id: momProfile.id,
     p_amount: amount,
     p_note: finalNote,
+    p_idempotency_key: idempotencyKey,
   });
 
   if (error) {
