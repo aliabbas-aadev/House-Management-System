@@ -1,0 +1,91 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --np-orange: #ff5a1f;
+  --np-orange-dark: #e04810;
+  --np-green: #00b16a;
+  --np-green-dark: #008f54;
+  --np-bg: #faf9f5;
+  --np-card: #ffffff;
+  --np-ink: #14111a;
+  --np-muted: #6b7280;
+}
+
+html.dark {
+  --np-bg: #0e0c11;
+  --np-card: #1c1822;
+  --np-ink: #f4f1f6;
+  --np-muted: #c9c3d0;
+}
+
+html,
+body {
+  background-color: var(--np-bg);
+  color: var(--np-ink);
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+  max-width: 100%;
+  overscroll-behavior-x: none;
+  touch-action: pan-y;
+}
+
+.hero-glass-card {
+  background: #5b21b6;
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  box-shadow:
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.55),
+    inset 0 -10px 24px rgba(255, 160, 110, 0.22),
+    0 18px 40px rgba(194, 65, 12, 0.32);
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+}
+
+.glass-panel {
+  background: rgba(255, 255, 255, 0.82);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.8),
+    0 10px 28px rgba(15, 23, 42, 0.06);
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+}
+
+html.dark .glass-panel {
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 12px 30px rgba(0, 0, 0, 0.35);
+}
+
+.neu-circle-btn {
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  box-shadow:
+    -3px -3px 8px rgba(255, 255, 255, 0.9),
+    4px 5px 10px rgba(15, 23, 42, 0.08);
+}
+
+html.dark .neu-circle-btn {
+  background: #1c1822;
+  border: 1px solid #37303f;
+  box-shadow:
+    -4px -4px 10px rgba(255, 255, 255, 0.07),
+    5px 6px 12px rgba(0, 0, 0, 0.6);
+}
+
+.glossy-avatar {
+  box-shadow:
+    inset 0 3px 4px rgba(255, 255, 255, 0.55),
+    inset 0 -4px 6px rgba(0, 0, 0, 0.22),
+    0 8px 16px rgba(0, 0, 0, 0.35);
+}
+
+.nayapay-gradient {
+  background: linear-gradient(135deg, #ff5a1f 0%, #ff7b3b 55%, #00b16a 130%);
+}

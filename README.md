@@ -1,0 +1,370 @@
+# House-Management-System
+
+A full-stack, mobile-first **Family Expense & Shared Household Wallet** (**HousePay**) built with **Next.js 15 (App Router)**, **TypeScript**, **Tailwind CSS v4**, and **PostgreSQL (Supabase)**. Designed with a **Liquid Glass + Neomorphic** fintech interface, atomic PostgreSQL transactions, role-based access control, and installable **PWA** support.
+
+---
+
+## Table of Contents
+1. [Features & Complete Workflow](#features--complete-workflow)
+2. [Tech Stack](#tech-stack)
+3. [UI & Design System](#ui--design-system)
+4. [Step 1: Clone & Install](#step-1-clone--install)
+5. [Step 2: PostgreSQL / Supabase Database Setup (Full SQL)](#step-2-postgresql--supabase-database-setup-full-sql)
+6. [Step 3: Environment Variables](#step-3-environment-variables)
+7. [Step 4: Create Users & Run Locally](#step-4-create-users--run-locally)
+8. [Deploy to Vercel](#deploy-to-vercel)
+
+---
+
+## Features & Complete Workflow
+
+### 1. Three-Tier Role-Based Access Control (RBAC)
+- **Contributor Admin (`contributor@example.com`)**:
+  - Views the **Shared Household Fund** balance, all family member balances, full transaction history, and **This Month's Budget** (read-only).
+  - Exclusively permitted to **Add Funds** into the shared household wallet.
+- **Manager Admin (`manager@example.com`)**:
+  - Shares and manages the **Shared Household Fund**.
+  - Sends allowances to children, records external household payments (daily groceries, utilities, vendors), inspects every child's individual transaction ledger, and resets children's passwords.
+  - Manages the **Budget** section with two dedicated tabs:
+    - **This Month Budget (Checklist)**: Plan monthly expenses, tick/untick completed items, and automatically track **Total**, **Executed**, and **Left** amounts (independent of wallet balance, no money transferred).
+    - **Default Items (Scheduled Auto-Send)**: Recurring monthly bills (e.g., House Rent) that deduct from the household fund when sent and lock for the current month (`YYYY-MM`) to prevent duplicate payments.
+- **Family Members / Children (`member1@example.com` – `member5@example.com`)**:
+  - Receive allowances into their personal wallets.
+  - **Transfer Money** to siblings/family or **Spend Anywhere** via a full-screen fintech transfer flow.
+  - Save frequent external recipients (Name, Business/Type, Default Purpose) in browser storage for one-tap repeat transfers.
+  - View personal transaction history and reset their own passwords.
+
+### 2. Atomic Financial Integrity
+- Every balance mutation (`add_mom_funds`, `send_to_child`, `send_to_external`, `execute_budget_item`) runs inside a PostgreSQL `SECURITY DEFINER` function with `FOR UPDATE` row locking and `CHECK (balance >= 0)` constraints so concurrent requests can never cause negative balances or race conditions.
+- No public signup page — accounts are pre-provisioned by the project owner for family privacy.
+
+---
+
+## Tech Stack
+
+| Layer | Technology | Role |
+| :--- | :--- | :--- |
+| **Framework** | Next.js 15 (App Router) | React Server/Client Components, API Route Handlers, Middleware |
+| **Language** | TypeScript (Strict) | Type-safe models, API payloads, and UI props |
+| **Styling** | Tailwind CSS v4 + Plus Jakarta Sans | Responsive mobile-first layout, Liquid Glass, Dark/Light themes |
+| **Icons** | Lucide React | Vector iconography |
+| **Database & Auth** | PostgreSQL + Supabase Auth | Relational schema, RLS policies, atomic PL/pgSQL RPCs |
+| **PWA** | Web App Manifest + Service Worker | Standalone mobile installability (iOS & Android) |
+
+---
+
+## UI & Design System
+
+- **Liquid Glass Hero Card (`.hero-glass-card`)**: Deep purple (`#5B21B6`) frosted glass balance card layered with radial color orbs (`#BE185D`, `#C2410C`, `#0F766E`), `backdrop-filter: blur(22px) saturate(180%)`, and specular inner borders.
+- **Glass Panels (`.glass-panel`)**: Translucent activity lists and empty states that adapt between **Light (`#FAF9F5`)** and **Dark (`#0E0C11`)** themes.
+- **Neomorphic Header Controls (`.neu-circle-btn`)**: Soft dual-shadow circular buttons for Theme Toggle, Password Reset, and Logout.
+- **Glossy 3D Avatars (`.glossy-avatar`)**: Pastel quick-send avatars with top highlight and bottom depth shading.
+- **Full-Screen Fintech Transfer Flow (`SendMoneyModal`)**:
+  1. **Choose / Add Recipient**: Select a family member or save a new external recipient.
+  2. **Dark Numeric Keypad (`Enter Amount`)**: Full-screen `100dvh` keypad with live wallet balance check.
+  3. **Confirm & Receipt**: Editable purpose, timestamp, and instant completion receipt.
+- **320px Mobile Responsive & App-Like Lock**: Tested down to `320px` width with horizontal scroll and pinch-zoom disabled (`touch-action: pan-y`, `overflow-x: hidden`).
+
+---
+
+## Step 1: Clone & Install
+
+```bash
+git clone https://github.com/aliabbas-aadev/House-Management-System.git
+cd House-Management-System
+npm install
+```
+
+---
+
+## Step 2: PostgreSQL / Supabase Database Setup (Full SQL)
+
+Open the **SQL Editor** in your PostgreSQL / Supabase dashboard and run the entire script below:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+
+-- 1. Profiles table (linked 1-to-1 with auth.users)
+CREATE TABLE IF NOT EXISTS public.profiles (
+  id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL UNIQUE,
+  role TEXT NOT NULL CHECK (role IN ('admin', 'child')),
+  balance NUMERIC(12, 2) NOT NULL DEFAULT 0 CHECK (balance >= 0),
+  avatar_color TEXT NOT NULL DEFAULT '#10b981',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 2. Transactions table
+CREATE TABLE IF NOT EXISTS public.transactions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  type TEXT NOT NULL CHECK (type IN ('fund_in', 'transfer', 'external_spend', 'child_spend', 'budget_send')),
+  sender_id UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+  receiver_id UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+  recipient_name TEXT,
+  amount NUMERIC(12, 2) NOT NULL CHECK (amount > 0),
+  purpose TEXT NOT NULL,
+  location TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 3. Monthly Budget Schedule & Checklist
+CREATE TABLE IF NOT EXISTS public.budget_items (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  created_by UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  recipient_name TEXT NOT NULL,
+  recipient_child_id UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+  amount NUMERIC(12, 2) NOT NULL CHECK (amount > 0),
+  purpose TEXT NOT NULL,
+  last_sent_month TEXT,
+  last_sent_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Indexes
+CREATE INDEX IF NOT EXISTS idx_transactions_sender ON public.transactions(sender_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_transactions_receiver ON public.transactions(receiver_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_transactions_created_at ON public.transactions(created_at DESC);
+
+-- Enable Row Level Security
+ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.transactions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.budget_items ENABLE ROW LEVEL SECURITY;
+
+-- RLS Policies
+CREATE POLICY "Profiles readable by owner or admin" ON public.profiles
+  FOR SELECT USING (
+    auth.uid() = id OR
+    EXISTS (SELECT 1 FROM public.profiles p WHERE p.id = auth.uid() AND p.role = 'admin')
+  );
+
+CREATE POLICY "Transactions readable by participant or admin" ON public.transactions
+  FOR SELECT USING (
+    auth.uid() = sender_id OR
+    auth.uid() = receiver_id OR
+    EXISTS (SELECT 1 FROM public.profiles p WHERE p.id = auth.uid() AND p.role = 'admin')
+  );
+
+CREATE POLICY "Budget items readable by admin" ON public.budget_items
+  FOR SELECT USING (
+    EXISTS (SELECT 1 FROM public.profiles p WHERE p.id = auth.uid() AND p.role = 'admin')
+  );
+
+CREATE POLICY "Budget items insertable by admin" ON public.budget_items
+  FOR INSERT WITH CHECK (
+    EXISTS (SELECT 1 FROM public.profiles p WHERE p.id = auth.uid() AND p.role = 'admin')
+  );
+
+CREATE POLICY "Budget items deletable by admin" ON public.budget_items
+  FOR DELETE USING (
+    EXISTS (SELECT 1 FROM public.profiles p WHERE p.id = auth.uid() AND p.role = 'admin')
+  );
+
+-- Atomic RPC: Add funds to household wallet
+CREATE OR REPLACE FUNCTION public.add_mom_funds(
+  p_mom_id UUID,
+  p_amount NUMERIC,
+  p_note TEXT DEFAULT 'Funds received'
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+  v_role TEXT;
+  v_new_balance NUMERIC;
+BEGIN
+  IF p_amount IS NULL OR p_amount <= 0 THEN
+    RAISE EXCEPTION 'Amount must be greater than zero';
+  END IF;
+
+  SELECT role INTO v_role FROM public.profiles WHERE id = p_mom_id FOR UPDATE;
+  IF v_role IS NULL OR v_role <> 'admin' THEN
+    RAISE EXCEPTION 'Only admin can add funds';
+  END IF;
+
+  UPDATE public.profiles
+  SET balance = balance + p_amount
+  WHERE id = p_mom_id
+  RETURNING balance INTO v_new_balance;
+
+  INSERT INTO public.transactions (type, sender_id, receiver_id, recipient_name, amount, purpose)
+  VALUES ('fund_in', NULL, p_mom_id, 'Household Wallet', p_amount, COALESCE(NULLIF(TRIM(p_note), ''), 'Funds received'));
+
+  RETURN jsonb_build_object('ok', true, 'balance', v_new_balance);
+END;
+$$;
+
+-- Atomic RPC: Admin sends money to a child
+CREATE OR REPLACE FUNCTION public.send_to_child(
+  p_mom_id UUID,
+  p_child_id UUID,
+  p_amount NUMERIC,
+  p_purpose TEXT
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+  v_mom_role TEXT;
+  v_mom_bal NUMERIC;
+  v_child_name TEXT;
+  v_child_role TEXT;
+BEGIN
+  IF p_amount IS NULL OR p_amount <= 0 THEN
+    RAISE EXCEPTION 'Amount must be greater than zero';
+  END IF;
+
+  SELECT role, balance INTO v_mom_role, v_mom_bal FROM public.profiles WHERE id = p_mom_id FOR UPDATE;
+  IF v_mom_role <> 'admin' THEN
+    RAISE EXCEPTION 'Only admin can distribute funds';
+  END IF;
+  IF v_mom_bal < p_amount THEN
+    RAISE EXCEPTION 'Insufficient balance';
+  END IF;
+
+  SELECT name, role INTO v_child_name, v_child_role FROM public.profiles WHERE id = p_child_id FOR UPDATE;
+  IF v_child_role IS NULL OR v_child_role <> 'child' THEN
+    RAISE EXCEPTION 'Invalid child recipient';
+  END IF;
+
+  UPDATE public.profiles SET balance = balance - p_amount WHERE id = p_mom_id;
+  UPDATE public.profiles SET balance = balance + p_amount WHERE id = p_child_id;
+
+  INSERT INTO public.transactions (type, sender_id, receiver_id, recipient_name, amount, purpose)
+  VALUES ('transfer', p_mom_id, p_child_id, v_child_name, p_amount, COALESCE(NULLIF(TRIM(p_purpose), ''), 'Allowance'));
+
+  RETURN jsonb_build_object('ok', true);
+END;
+$$;
+
+-- Atomic RPC: Admin sends money to external recipient
+CREATE OR REPLACE FUNCTION public.send_to_external(
+  p_mom_id UUID,
+  p_recipient_name TEXT,
+  p_purpose TEXT,
+  p_amount NUMERIC
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+  v_mom_role TEXT;
+  v_mom_bal NUMERIC;
+BEGIN
+  IF p_amount IS NULL OR p_amount <= 0 THEN
+    RAISE EXCEPTION 'Amount must be greater than zero';
+  END IF;
+  IF TRIM(COALESCE(p_recipient_name, '')) = '' THEN
+    RAISE EXCEPTION 'Recipient name is required';
+  END IF;
+  IF TRIM(COALESCE(p_purpose, '')) = '' THEN
+    RAISE EXCEPTION 'Purpose is required';
+  END IF;
+
+  SELECT role, balance INTO v_mom_role, v_mom_bal FROM public.profiles WHERE id = p_mom_id FOR UPDATE;
+  IF v_mom_role <> 'admin' THEN
+    RAISE EXCEPTION 'Only admin can send external payments';
+  END IF;
+  IF v_mom_bal < p_amount THEN
+    RAISE EXCEPTION 'Insufficient balance';
+  END IF;
+
+  UPDATE public.profiles SET balance = balance - p_amount WHERE id = p_mom_id;
+
+  INSERT INTO public.transactions (type, sender_id, receiver_id, recipient_name, amount, purpose)
+  VALUES ('external_spend', p_mom_id, NULL, TRIM(p_recipient_name), p_amount, TRIM(p_purpose));
+
+  RETURN jsonb_build_object('ok', true);
+END;
+$$;
+
+-- Atomic RPC: Execute scheduled budget default item once per month
+CREATE OR REPLACE FUNCTION public.execute_budget_item(
+  p_mom_id UUID,
+  p_budget_id UUID,
+  p_month_key TEXT
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+  v_mom_role TEXT;
+  v_mom_bal NUMERIC;
+  v_item RECORD;
+BEGIN
+  SELECT role, balance INTO v_mom_role, v_mom_bal FROM public.profiles WHERE id = p_mom_id FOR UPDATE;
+  IF v_mom_role <> 'admin' THEN
+    RAISE EXCEPTION 'Only admin can execute budget payments';
+  END IF;
+
+  SELECT * INTO v_item FROM public.budget_items WHERE id = p_budget_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Budget item not found';
+  END IF;
+
+  IF v_item.last_sent_month = p_month_key THEN
+    RAISE EXCEPTION 'Already sent for this month (%)', p_month_key;
+  END IF;
+
+  IF v_mom_bal < v_item.amount THEN
+    RAISE EXCEPTION 'Insufficient balance';
+  END IF;
+
+  UPDATE public.profiles SET balance = balance - v_item.amount WHERE id = p_mom_id;
+
+  IF v_item.recipient_child_id IS NOT NULL THEN
+    UPDATE public.profiles SET balance = balance + v_item.amount WHERE id = v_item.recipient_child_id;
+  END IF;
+
+  UPDATE public.budget_items
+  SET last_sent_month = p_month_key, last_sent_at = NOW()
+  WHERE id = p_budget_id;
+
+  INSERT INTO public.transactions (type, sender_id, receiver_id, recipient_name, amount, purpose)
+  VALUES ('budget_send', p_mom_id, v_item.recipient_child_id, v_item.recipient_name, v_item.amount, v_item.title || ' — ' || v_item.purpose);
+
+  RETURN jsonb_build_object('ok', true);
+END;
+$$;
+
+-- Grant permissions for API roles
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+GRANT ALL ON ALL TABLES IN SCHEMA public TO authenticated, service_role;
+GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO authenticated, service_role;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO authenticated, service_role;
+```
+
+---
+
+## Step 3: Environment Variables
+
+Create a `.env.local` file in the root directory (never commit this file):
+
+```env
+NEXT_PUBLIC_SUPABASE_URL=https://your-project-id.supabase.co
+NEXT_PUBLIC_SUPABASE_ANON_KEY=your-anon-public-key
+SUPABASE_SERVICE_ROLE_KEY=your-service-role-secret-key
+```
+
+---
+
+## Step 4: Create Users & Run Locally
+
+1. In your **Supabase Dashboard → Authentication → Users**, create your family users (with **Auto Confirm User** enabled):
+   - `manager@example.com` (Manager Admin)
+   - `contributor@example.com` (Contributor Admin)
+   - `member1@example.com` through `member5@example.com` (Family Members)
+2. Start the development server:
+   ```bash
+   npm run dev
+   ```
+3. Open `http://localhost:3000` and sign in — `public.profiles` will automatically sync on first login.
+
+---
+
+## Deploy to Vercel
+
+1. Push your code to GitHub (excluding `.env.local`, `.next/`, and `node_modules/`).
+2. Import the repository in **Vercel** and add the 3 environment variables from `.env.local` in **Project Settings → Environment Variables**.
+3. Deploy!
