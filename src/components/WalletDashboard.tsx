@@ -159,27 +159,36 @@ export function WalletDashboard() {
         ? crypto.randomUUID()
         : `${Date.now()}-${Math.random().toString(36).slice(2)}`);
     if (!fundIdempotencyKey) setFundIdempotencyKey(key);
-    const res = await fetch("/api/funds/add", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        amount: Number(fundAmount),
-        note: fundNote,
-        idempotencyKey: key,
-      }),
-    });
-    const data = await res.json();
-    setSubmitting(false);
-    if (!res.ok) {
-      setFeedback({ type: "error", text: data.error });
-      return;
+
+    try {
+      const res = await fetch("/api/funds/add", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          amount: Number(fundAmount),
+          note: fundNote,
+          idempotencyKey: key,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({ type: "error", text: data.error });
+        return;
+      }
+      setFundAmount("");
+      setFundNote("");
+      setFundIdempotencyKey("");
+      setShowAddFunds(false);
+      setFeedback({ type: "success", text: "Funds added to your wallet!" });
+      await loadDashboard();
+    } catch {
+      setFeedback({
+        type: "error",
+        text: "Network error adding funds. You can safely retry.",
+      });
+    } finally {
+      setSubmitting(false);
     }
-    setFundAmount("");
-    setFundNote("");
-    setFundIdempotencyKey("");
-    setShowAddFunds(false);
-    setFeedback({ type: "success", text: "Funds added to your wallet!" });
-    await loadDashboard();
   }
 
   async function handleCreateBudget(e: React.FormEvent) {

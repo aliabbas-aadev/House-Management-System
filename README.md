@@ -126,6 +126,17 @@ CREATE TABLE IF NOT EXISTS public.budget_items (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- 4. Atomic Idempotency Records (concurrency-safe deduplication & payload verification)
+CREATE TABLE IF NOT EXISTS public.idempotency_records (
+  actor_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  idempotency_key TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  response JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (actor_id, idempotency_key)
+);
+
 -- Safe migration for existing databases
 ALTER TABLE public.transactions
   ADD COLUMN IF NOT EXISTS idempotency_key TEXT UNIQUE;
@@ -139,6 +150,7 @@ CREATE INDEX IF NOT EXISTS idx_transactions_created_at ON public.transactions(cr
 ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.transactions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.budget_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.idempotency_records ENABLE ROW LEVEL SECURITY;
 
 -- Non-recursive admin helper (prevents infinite RLS recursion on profiles)
 CREATE OR REPLACE FUNCTION public.is_admin()
@@ -193,15 +205,35 @@ AS $$
 DECLARE
   v_role TEXT;
   v_new_balance NUMERIC;
+  v_tx_id UUID;
+  v_payload_hash TEXT := encode(digest(p_amount::TEXT || '|' || COALESCE(TRIM(p_note), ''), 'sha256'), 'hex');
+  v_claimed UUID;
+  v_existing RECORD;
+  v_resp JSONB;
 BEGIN
   IF p_amount IS NULL OR p_amount <= 0 THEN
     RAISE EXCEPTION 'Amount must be greater than zero';
   END IF;
 
-  IF p_idempotency_key IS NOT NULL AND EXISTS (
-    SELECT 1 FROM public.transactions WHERE idempotency_key = p_idempotency_key
-  ) THEN
-    RETURN jsonb_build_object('ok', true, 'duplicate', true);
+  IF p_idempotency_key IS NOT NULL THEN
+    INSERT INTO public.idempotency_records (actor_id, idempotency_key, operation, payload_hash)
+    VALUES (p_mom_id, p_idempotency_key, 'add_mom_funds', v_payload_hash)
+    ON CONFLICT (actor_id, idempotency_key) DO NOTHING
+    RETURNING actor_id INTO v_claimed;
+
+    IF v_claimed IS NULL THEN
+      SELECT * INTO v_existing
+      FROM public.idempotency_records
+      WHERE actor_id = p_mom_id AND idempotency_key = p_idempotency_key
+      FOR UPDATE;
+
+      IF v_existing.operation <> 'add_mom_funds' OR v_existing.payload_hash <> v_payload_hash THEN
+        RAISE EXCEPTION 'Idempotency key reused with different payload';
+      END IF;
+      IF v_existing.response IS NOT NULL THEN
+        RETURN v_existing.response;
+      END IF;
+    END IF;
   END IF;
 
   SELECT role INTO v_role FROM public.profiles WHERE id = p_mom_id FOR UPDATE;
@@ -215,9 +247,18 @@ BEGIN
   RETURNING balance INTO v_new_balance;
 
   INSERT INTO public.transactions (type, sender_id, receiver_id, recipient_name, amount, purpose, idempotency_key)
-  VALUES ('fund_in', NULL, p_mom_id, 'Household Wallet', p_amount, COALESCE(NULLIF(TRIM(p_note), ''), 'Funds received'), p_idempotency_key);
+  VALUES ('fund_in', NULL, p_mom_id, 'Household Wallet', p_amount, COALESCE(NULLIF(TRIM(p_note), ''), 'Funds received'), p_idempotency_key)
+  RETURNING id INTO v_tx_id;
 
-  RETURN jsonb_build_object('ok', true, 'balance', v_new_balance);
+  v_resp := jsonb_build_object('ok', true, 'balance', v_new_balance, 'transactionId', v_tx_id);
+
+  IF p_idempotency_key IS NOT NULL THEN
+    UPDATE public.idempotency_records
+    SET response = v_resp
+    WHERE actor_id = p_mom_id AND idempotency_key = p_idempotency_key;
+  END IF;
+
+  RETURN v_resp;
 END;
 $$;
 
@@ -238,15 +279,35 @@ DECLARE
   v_mom_bal NUMERIC;
   v_child_name TEXT;
   v_child_role TEXT;
+  v_tx_id UUID;
+  v_payload_hash TEXT := encode(digest(p_child_id::TEXT || '|' || p_amount::TEXT || '|' || COALESCE(TRIM(p_purpose), ''), 'sha256'), 'hex');
+  v_claimed UUID;
+  v_existing RECORD;
+  v_resp JSONB;
 BEGIN
   IF p_amount IS NULL OR p_amount <= 0 THEN
     RAISE EXCEPTION 'Amount must be greater than zero';
   END IF;
 
-  IF p_idempotency_key IS NOT NULL AND EXISTS (
-    SELECT 1 FROM public.transactions WHERE idempotency_key = p_idempotency_key
-  ) THEN
-    RETURN jsonb_build_object('ok', true, 'duplicate', true);
+  IF p_idempotency_key IS NOT NULL THEN
+    INSERT INTO public.idempotency_records (actor_id, idempotency_key, operation, payload_hash)
+    VALUES (p_mom_id, p_idempotency_key, 'send_to_child', v_payload_hash)
+    ON CONFLICT (actor_id, idempotency_key) DO NOTHING
+    RETURNING actor_id INTO v_claimed;
+
+    IF v_claimed IS NULL THEN
+      SELECT * INTO v_existing
+      FROM public.idempotency_records
+      WHERE actor_id = p_mom_id AND idempotency_key = p_idempotency_key
+      FOR UPDATE;
+
+      IF v_existing.operation <> 'send_to_child' OR v_existing.payload_hash <> v_payload_hash THEN
+        RAISE EXCEPTION 'Idempotency key reused with different payload';
+      END IF;
+      IF v_existing.response IS NOT NULL THEN
+        RETURN v_existing.response;
+      END IF;
+    END IF;
   END IF;
 
   SELECT role, balance INTO v_mom_role, v_mom_bal FROM public.profiles WHERE id = p_mom_id FOR UPDATE;
@@ -266,9 +327,18 @@ BEGIN
   UPDATE public.profiles SET balance = balance + p_amount WHERE id = p_child_id;
 
   INSERT INTO public.transactions (type, sender_id, receiver_id, recipient_name, amount, purpose, idempotency_key)
-  VALUES ('transfer', p_mom_id, p_child_id, v_child_name, p_amount, COALESCE(NULLIF(TRIM(p_purpose), ''), 'Allowance'), p_idempotency_key);
+  VALUES ('transfer', p_mom_id, p_child_id, v_child_name, p_amount, COALESCE(NULLIF(TRIM(p_purpose), ''), 'Allowance'), p_idempotency_key)
+  RETURNING id INTO v_tx_id;
 
-  RETURN jsonb_build_object('ok', true);
+  v_resp := jsonb_build_object('ok', true, 'transactionId', v_tx_id);
+
+  IF p_idempotency_key IS NOT NULL THEN
+    UPDATE public.idempotency_records
+    SET response = v_resp
+    WHERE actor_id = p_mom_id AND idempotency_key = p_idempotency_key;
+  END IF;
+
+  RETURN v_resp;
 END;
 $$;
 
@@ -287,6 +357,11 @@ AS $$
 DECLARE
   v_mom_role TEXT;
   v_mom_bal NUMERIC;
+  v_tx_id UUID;
+  v_payload_hash TEXT := encode(digest(COALESCE(TRIM(p_recipient_name), '') || '|' || p_amount::TEXT || '|' || COALESCE(TRIM(p_purpose), ''), 'sha256'), 'hex');
+  v_claimed UUID;
+  v_existing RECORD;
+  v_resp JSONB;
 BEGIN
   IF p_amount IS NULL OR p_amount <= 0 THEN
     RAISE EXCEPTION 'Amount must be greater than zero';
@@ -298,10 +373,25 @@ BEGIN
     RAISE EXCEPTION 'Purpose is required';
   END IF;
 
-  IF p_idempotency_key IS NOT NULL AND EXISTS (
-    SELECT 1 FROM public.transactions WHERE idempotency_key = p_idempotency_key
-  ) THEN
-    RETURN jsonb_build_object('ok', true, 'duplicate', true);
+  IF p_idempotency_key IS NOT NULL THEN
+    INSERT INTO public.idempotency_records (actor_id, idempotency_key, operation, payload_hash)
+    VALUES (p_mom_id, p_idempotency_key, 'send_to_external', v_payload_hash)
+    ON CONFLICT (actor_id, idempotency_key) DO NOTHING
+    RETURNING actor_id INTO v_claimed;
+
+    IF v_claimed IS NULL THEN
+      SELECT * INTO v_existing
+      FROM public.idempotency_records
+      WHERE actor_id = p_mom_id AND idempotency_key = p_idempotency_key
+      FOR UPDATE;
+
+      IF v_existing.operation <> 'send_to_external' OR v_existing.payload_hash <> v_payload_hash THEN
+        RAISE EXCEPTION 'Idempotency key reused with different payload';
+      END IF;
+      IF v_existing.response IS NOT NULL THEN
+        RETURN v_existing.response;
+      END IF;
+    END IF;
   END IF;
 
   SELECT role, balance INTO v_mom_role, v_mom_bal FROM public.profiles WHERE id = p_mom_id FOR UPDATE;
@@ -315,9 +405,18 @@ BEGIN
   UPDATE public.profiles SET balance = balance - p_amount WHERE id = p_mom_id;
 
   INSERT INTO public.transactions (type, sender_id, receiver_id, recipient_name, amount, purpose, idempotency_key)
-  VALUES ('external_spend', p_mom_id, NULL, TRIM(p_recipient_name), p_amount, TRIM(p_purpose), p_idempotency_key);
+  VALUES ('external_spend', p_mom_id, NULL, TRIM(p_recipient_name), p_amount, TRIM(p_purpose), p_idempotency_key)
+  RETURNING id INTO v_tx_id;
 
-  RETURN jsonb_build_object('ok', true);
+  v_resp := jsonb_build_object('ok', true, 'transactionId', v_tx_id);
+
+  IF p_idempotency_key IS NOT NULL THEN
+    UPDATE public.idempotency_records
+    SET response = v_resp
+    WHERE actor_id = p_mom_id AND idempotency_key = p_idempotency_key;
+  END IF;
+
+  RETURN v_resp;
 END;
 $$;
 
@@ -337,6 +436,11 @@ AS $$
 DECLARE
   v_sender_bal NUMERIC;
   v_receiver_name TEXT;
+  v_tx_id UUID;
+  v_payload_hash TEXT := encode(digest(p_receiver_id::TEXT || '|' || p_amount::TEXT || '|' || COALESCE(TRIM(p_purpose), ''), 'sha256'), 'hex');
+  v_claimed UUID;
+  v_existing RECORD;
+  v_resp JSONB;
 BEGIN
   IF p_amount IS NULL OR p_amount <= 0 THEN
     RAISE EXCEPTION 'Amount must be greater than zero';
@@ -345,10 +449,25 @@ BEGIN
     RAISE EXCEPTION 'Cannot transfer to yourself';
   END IF;
 
-  IF p_idempotency_key IS NOT NULL AND EXISTS (
-    SELECT 1 FROM public.transactions WHERE idempotency_key = p_idempotency_key
-  ) THEN
-    RETURN jsonb_build_object('ok', true, 'duplicate', true);
+  IF p_idempotency_key IS NOT NULL THEN
+    INSERT INTO public.idempotency_records (actor_id, idempotency_key, operation, payload_hash)
+    VALUES (p_sender_id, p_idempotency_key, 'member_transfer', v_payload_hash)
+    ON CONFLICT (actor_id, idempotency_key) DO NOTHING
+    RETURNING actor_id INTO v_claimed;
+
+    IF v_claimed IS NULL THEN
+      SELECT * INTO v_existing
+      FROM public.idempotency_records
+      WHERE actor_id = p_sender_id AND idempotency_key = p_idempotency_key
+      FOR UPDATE;
+
+      IF v_existing.operation <> 'member_transfer' OR v_existing.payload_hash <> v_payload_hash THEN
+        RAISE EXCEPTION 'Idempotency key reused with different payload';
+      END IF;
+      IF v_existing.response IS NOT NULL THEN
+        RETURN v_existing.response;
+      END IF;
+    END IF;
   END IF;
 
   -- Lock in deterministic UUID order to avoid deadlocks
@@ -374,9 +493,18 @@ BEGIN
   UPDATE public.profiles SET balance = balance + p_amount WHERE id = p_receiver_id;
 
   INSERT INTO public.transactions (type, sender_id, receiver_id, recipient_name, amount, purpose, created_at, idempotency_key)
-  VALUES ('transfer', p_sender_id, p_receiver_id, v_receiver_name, p_amount, COALESCE(NULLIF(TRIM(p_purpose), ''), 'Transfer'), COALESCE(p_created_at, NOW()), p_idempotency_key);
+  VALUES ('transfer', p_sender_id, p_receiver_id, v_receiver_name, p_amount, COALESCE(NULLIF(TRIM(p_purpose), ''), 'Transfer'), COALESCE(p_created_at, NOW()), p_idempotency_key)
+  RETURNING id INTO v_tx_id;
 
-  RETURN jsonb_build_object('ok', true);
+  v_resp := jsonb_build_object('ok', true, 'transactionId', v_tx_id);
+
+  IF p_idempotency_key IS NOT NULL THEN
+    UPDATE public.idempotency_records
+    SET response = v_resp
+    WHERE actor_id = p_sender_id AND idempotency_key = p_idempotency_key;
+  END IF;
+
+  RETURN v_resp;
 END;
 $$;
 
@@ -395,6 +523,11 @@ SET search_path = public
 AS $$
 DECLARE
   v_sender_bal NUMERIC;
+  v_tx_id UUID;
+  v_payload_hash TEXT := encode(digest(COALESCE(TRIM(p_recipient_name), '') || '|' || p_amount::TEXT || '|' || COALESCE(TRIM(p_purpose), ''), 'sha256'), 'hex');
+  v_claimed UUID;
+  v_existing RECORD;
+  v_resp JSONB;
 BEGIN
   IF p_amount IS NULL OR p_amount <= 0 THEN
     RAISE EXCEPTION 'Amount must be greater than zero';
@@ -406,10 +539,25 @@ BEGIN
     RAISE EXCEPTION 'Purpose is required';
   END IF;
 
-  IF p_idempotency_key IS NOT NULL AND EXISTS (
-    SELECT 1 FROM public.transactions WHERE idempotency_key = p_idempotency_key
-  ) THEN
-    RETURN jsonb_build_object('ok', true, 'duplicate', true);
+  IF p_idempotency_key IS NOT NULL THEN
+    INSERT INTO public.idempotency_records (actor_id, idempotency_key, operation, payload_hash)
+    VALUES (p_sender_id, p_idempotency_key, 'member_external_spend', v_payload_hash)
+    ON CONFLICT (actor_id, idempotency_key) DO NOTHING
+    RETURNING actor_id INTO v_claimed;
+
+    IF v_claimed IS NULL THEN
+      SELECT * INTO v_existing
+      FROM public.idempotency_records
+      WHERE actor_id = p_sender_id AND idempotency_key = p_idempotency_key
+      FOR UPDATE;
+
+      IF v_existing.operation <> 'member_external_spend' OR v_existing.payload_hash <> v_payload_hash THEN
+        RAISE EXCEPTION 'Idempotency key reused with different payload';
+      END IF;
+      IF v_existing.response IS NOT NULL THEN
+        RETURN v_existing.response;
+      END IF;
+    END IF;
   END IF;
 
   SELECT balance INTO v_sender_bal FROM public.profiles WHERE id = p_sender_id FOR UPDATE;
@@ -423,9 +571,18 @@ BEGIN
   UPDATE public.profiles SET balance = balance - p_amount WHERE id = p_sender_id;
 
   INSERT INTO public.transactions (type, sender_id, receiver_id, recipient_name, amount, purpose, created_at, idempotency_key)
-  VALUES ('external_spend', p_sender_id, NULL, TRIM(p_recipient_name), p_amount, TRIM(p_purpose), COALESCE(p_created_at, NOW()), p_idempotency_key);
+  VALUES ('external_spend', p_sender_id, NULL, TRIM(p_recipient_name), p_amount, TRIM(p_purpose), COALESCE(p_created_at, NOW()), p_idempotency_key)
+  RETURNING id INTO v_tx_id;
 
-  RETURN jsonb_build_object('ok', true);
+  v_resp := jsonb_build_object('ok', true, 'transactionId', v_tx_id);
+
+  IF p_idempotency_key IS NOT NULL THEN
+    UPDATE public.idempotency_records
+    SET response = v_resp
+    WHERE actor_id = p_sender_id AND idempotency_key = p_idempotency_key;
+  END IF;
+
+  RETURN v_resp;
 END;
 $$;
 
@@ -442,6 +599,7 @@ AS $$
 DECLARE
   v_mom_role TEXT;
   v_mom_bal NUMERIC;
+  v_child_role TEXT;
   v_item RECORD;
   v_current_month TEXT := to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM');
 BEGIN
@@ -467,11 +625,15 @@ BEGIN
     RAISE EXCEPTION 'Insufficient balance';
   END IF;
 
-  UPDATE public.profiles SET balance = balance - v_item.amount WHERE id = p_mom_id;
-
   IF v_item.recipient_child_id IS NOT NULL THEN
+    SELECT role INTO v_child_role FROM public.profiles WHERE id = v_item.recipient_child_id FOR UPDATE;
+    IF v_child_role IS NULL OR v_child_role <> 'child' THEN
+      RAISE EXCEPTION 'Budget recipient must be a child account';
+    END IF;
     UPDATE public.profiles SET balance = balance + v_item.amount WHERE id = v_item.recipient_child_id;
   END IF;
+
+  UPDATE public.profiles SET balance = balance - v_item.amount WHERE id = p_mom_id;
 
   UPDATE public.budget_items
   SET last_sent_month = v_current_month, last_sent_at = NOW()
@@ -486,8 +648,11 @@ $$;
 
 -- Strict permissions: revoke direct table writes & RPC execution from anon/authenticated; only service_role (Next.js API) can mutate
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC, anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM PUBLIC, anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON FUNCTIONS FROM PUBLIC, anon, authenticated;
+
 GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
-GRANT SELECT ON ALL TABLES IN SCHEMA public TO authenticated;
+GRANT SELECT ON public.profiles, public.transactions, public.budget_items TO authenticated;
 GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
 GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO service_role;
 

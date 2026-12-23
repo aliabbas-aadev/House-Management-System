@@ -30,6 +30,12 @@ export async function POST(req: Request) {
       { status: 400 }
     );
   }
+  if (!idempotencyKey) {
+    return NextResponse.json(
+      { error: "Missing idempotencyKey" },
+      { status: 400 }
+    );
+  }
 
   const admin = createAdminSupabase();
   const { data: caller } = await admin

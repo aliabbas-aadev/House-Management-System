@@ -26,7 +26,12 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Only Mom can manage budget" }, { status: 403 });
   }
 
-  const body = await req.json();
+  let body: Record<string, unknown>;
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
   const title = typeof body.title === "string" ? body.title.trim() : "";
   const recipientName =
     typeof body.recipientName === "string" ? body.recipientName.trim() : "";
@@ -42,6 +47,21 @@ export async function POST(req: Request) {
       { error: "Title, recipient, purpose, and valid amount are required" },
       { status: 400 }
     );
+  }
+
+  if (recipientChildId) {
+    const { data: targetChild } = await admin
+      .from("profiles")
+      .select("id, role")
+      .eq("id", recipientChildId)
+      .single();
+
+    if (!targetChild || targetChild.role !== "child") {
+      return NextResponse.json(
+        { error: "Budget child recipient must be a valid child account" },
+        { status: 400 }
+      );
+    }
   }
 
   const { data, error } = await admin
