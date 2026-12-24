@@ -108,7 +108,7 @@ CREATE TABLE IF NOT EXISTS public.transactions (
   amount NUMERIC(12, 2) NOT NULL CHECK (amount > 0),
   purpose TEXT NOT NULL,
   location TEXT,
-  idempotency_key TEXT UNIQUE,
+  idempotency_key TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -139,12 +139,15 @@ CREATE TABLE IF NOT EXISTS public.idempotency_records (
 
 -- Safe migration for existing databases
 ALTER TABLE public.transactions
-  ADD COLUMN IF NOT EXISTS idempotency_key TEXT UNIQUE;
+  ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+ALTER TABLE public.transactions
+  DROP CONSTRAINT IF EXISTS transactions_idempotency_key_key;
 
 -- Indexes for fast queries
 CREATE INDEX IF NOT EXISTS idx_transactions_sender ON public.transactions(sender_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_transactions_receiver ON public.transactions(receiver_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_transactions_created_at ON public.transactions(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_transactions_idempotency_key ON public.transactions(idempotency_key);
 
 -- Enable Row Level Security
 ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
@@ -310,15 +313,21 @@ BEGIN
     END IF;
   END IF;
 
-  SELECT role, balance INTO v_mom_role, v_mom_bal FROM public.profiles WHERE id = p_mom_id FOR UPDATE;
-  IF v_mom_role <> 'admin' THEN
+  -- Lock profiles in deterministic UUID order to prevent deadlocks
+  IF p_mom_id < p_child_id THEN
+    SELECT role, balance INTO v_mom_role, v_mom_bal FROM public.profiles WHERE id = p_mom_id FOR UPDATE;
+    SELECT name, role INTO v_child_name, v_child_role FROM public.profiles WHERE id = p_child_id FOR UPDATE;
+  ELSE
+    SELECT name, role INTO v_child_name, v_child_role FROM public.profiles WHERE id = p_child_id FOR UPDATE;
+    SELECT role, balance INTO v_mom_role, v_mom_bal FROM public.profiles WHERE id = p_mom_id FOR UPDATE;
+  END IF;
+
+  IF v_mom_role IS NULL OR v_mom_role <> 'admin' THEN
     RAISE EXCEPTION 'Only admin can distribute funds';
   END IF;
   IF v_mom_bal < p_amount THEN
     RAISE EXCEPTION 'Insufficient balance';
   END IF;
-
-  SELECT name, role INTO v_child_name, v_child_role FROM public.profiles WHERE id = p_child_id FOR UPDATE;
   IF v_child_role IS NULL OR v_child_role <> 'child' THEN
     RAISE EXCEPTION 'Invalid child recipient';
   END IF;
@@ -601,13 +610,8 @@ DECLARE
   v_mom_bal NUMERIC;
   v_child_role TEXT;
   v_item RECORD;
-  v_current_month TEXT := to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM');
+  v_current_month TEXT := to_char(NOW() AT TIME ZONE 'Asia/Karachi', 'YYYY-MM');
 BEGIN
-  SELECT role, balance INTO v_mom_role, v_mom_bal FROM public.profiles WHERE id = p_mom_id FOR UPDATE;
-  IF v_mom_role <> 'admin' THEN
-    RAISE EXCEPTION 'Only admin can execute budget payments';
-  END IF;
-
   SELECT * INTO v_item FROM public.budget_items WHERE id = p_budget_id FOR UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Budget item not found';
@@ -621,15 +625,30 @@ BEGIN
     RAISE EXCEPTION 'Already sent for this month (%)', v_current_month;
   END IF;
 
+  -- Lock profiles in deterministic UUID order to prevent deadlocks
+  IF v_item.recipient_child_id IS NOT NULL THEN
+    IF p_mom_id < v_item.recipient_child_id THEN
+      SELECT role, balance INTO v_mom_role, v_mom_bal FROM public.profiles WHERE id = p_mom_id FOR UPDATE;
+      SELECT role INTO v_child_role FROM public.profiles WHERE id = v_item.recipient_child_id FOR UPDATE;
+    ELSE
+      SELECT role INTO v_child_role FROM public.profiles WHERE id = v_item.recipient_child_id FOR UPDATE;
+      SELECT role, balance INTO v_mom_role, v_mom_bal FROM public.profiles WHERE id = p_mom_id FOR UPDATE;
+    END IF;
+    IF v_child_role IS NULL OR v_child_role <> 'child' THEN
+      RAISE EXCEPTION 'Budget recipient must be a child account';
+    END IF;
+  ELSE
+    SELECT role, balance INTO v_mom_role, v_mom_bal FROM public.profiles WHERE id = p_mom_id FOR UPDATE;
+  END IF;
+
+  IF v_mom_role IS NULL OR v_mom_role <> 'admin' THEN
+    RAISE EXCEPTION 'Only admin can execute budget payments';
+  END IF;
   IF v_mom_bal < v_item.amount THEN
     RAISE EXCEPTION 'Insufficient balance';
   END IF;
 
   IF v_item.recipient_child_id IS NOT NULL THEN
-    SELECT role INTO v_child_role FROM public.profiles WHERE id = v_item.recipient_child_id FOR UPDATE;
-    IF v_child_role IS NULL OR v_child_role <> 'child' THEN
-      RAISE EXCEPTION 'Budget recipient must be a child account';
-    END IF;
     UPDATE public.profiles SET balance = balance + v_item.amount WHERE id = v_item.recipient_child_id;
   END IF;
 
